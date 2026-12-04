@@ -173,7 +173,12 @@ def post_boot(config_path):
                 upload(config['relay'],config['receipt'],'reporter-preflight',snapshot=after,same_vm=True,new_boot=False)
                 config_path.with_name('ready').touch(mode=0o600)
                 return
-            upload(config['relay'],config['receipt'],'post-reboot',snapshot=after,same_vm=True,new_boot=True,
+            initial=after
+            time.sleep(70)
+            after=machine_snapshot()
+            if after['registry_exit'] or after['vm_sha256']!=initial['vm_sha256'] or after['boot_epoch']!=initial['boot_epoch']:
+                continue
+            upload(config['relay'],config['receipt'],'post-reboot',snapshot=after,early_registry=initial,same_vm=True,new_boot=True,
                    before_registration_count=config['registration_count'])
             Path('/Library/LaunchDaemons/vip.ucnnn.qa.reboot-eec77ea8.plist').unlink(missing_ok=True)
             config_path.unlink(missing_ok=True)
@@ -265,96 +270,6 @@ def keychain_receipt():
             'system_integrity_status':raw(run(['/usr/bin/csrutil','status']))[-650:]}
 
 
-def stage_unsigned(home, root, qa_dmg, build_env, relay, key):
-    folder=home/'unsigned-image-source'; folder.mkdir()
-    mount=home/'unsigned-source-mount'; mount.mkdir()
-    must(['/usr/bin/hdiutil','attach',qa_dmg,'-readonly','-nobrowse','-quiet','-mountpoint',mount])
-    try:
-        must(['/usr/bin/ditto',mount/'UC001.app',folder/'UC001.app'])
-    finally:
-        must(['/usr/bin/hdiutil','detach',mount,'-quiet'])
-    app=folder/'UC001.app'
-    tunnel=app/'Contents/Library/SystemExtensions'/f'{TARGET}.systemextension'
-    targets={'host':app,'extension':tunnel}
-    template_team='__UCONE_TEAM_ID__'
-    team_prefix=f'{template_team}.vip.ucnnn.uc001.macos'
-    for target in (tunnel,app):
-        must(['/usr/bin/codesign','--remove-signature',target])
-        signature_dir=target/'Contents/_CodeSignature'
-        if signature_dir.exists(): shutil.rmtree(signature_dir)
-    tunnel_info=tunnel/'Contents/Info.plist'
-    properties=plistlib.loads(tunnel_info.read_bytes())
-    properties['NetworkExtension']['NEMachServiceName']=team_prefix+'.tunnel'
-    tunnel_info.write_bytes(plistlib.dumps(properties,sort_keys=True))
-    (folder/'Applications').symlink_to('/Applications')
-    helpers=runpy.run_path(str(root/'scripts/build-macos.py'))
-    entitlements={}
-    for name, label in (('host','app'),('extension','tunnel')):
-        path=helpers['release_entitlements'](label,template_team,home)
-        entitlements[name]=plistlib.loads(path.read_bytes())
-    assert entitlements['host']['com.apple.developer.system-extension.install'] is True
-    group='com.apple.security.application-groups'; team_id='com.apple.developer.team-identifier'
-    network='com.apple.developer.networking.networkextension'
-    for values in entitlements.values():
-        assert values[group]==[team_prefix] and values[team_id]==template_team
-        assert values[network]==['packet-tunnel-provider-systemextension']
-    checks={}
-    def code_is_unsigned(path):
-        result=run(['/usr/bin/codesign','--display','--verbose=4',path])
-        diagnosis=raw(result)
-        assert result.returncode!=0 and 'not signed at all' in diagnosis, diagnosis[-2000:]
-        return result.returncode
-    for name,bundle in targets.items():
-        info=plistlib.loads((bundle/'Contents/Info.plist').read_bytes())
-        assert info['CFBundleShortVersionString']=='0.1.0'
-        assert info['CFBundleIdentifier']==('vip.ucnnn.uc001.macos' if name=='host' else TARGET)
-        assert not (bundle/'Contents/embedded.provisionprofile').exists()
-        binary=bundle/'Contents/MacOS'/info['CFBundleExecutable']
-        must(['xcrun','lipo',binary,'-verify_arch','arm64','x86_64'])
-        checks[name]={'bundle':info['CFBundleIdentifier'],'binary_sha256':hashlib.sha256(binary.read_bytes()).hexdigest(),
-                      'architectures':['arm64','x86_64'],'codesign_display_exit':code_is_unsigned(bundle),
-                      'version':info['CFBundleShortVersionString'],'has_profile':False}
-    dmg=home/'uc001-0.1.0-unsigned.dmg'
-    must(['hdiutil','create','-format','UDZO','-volname','UC001','-srcfolder',folder,dmg],extra=build_env,timeout=240)
-    must(['/usr/bin/hdiutil','verify',dmg],timeout=150)
-    dmg_unsigned=code_is_unsigned(dmg)
-    must(['/usr/bin/hdiutil','attach',dmg,'-readonly','-nobrowse','-quiet','-mountpoint',mount])
-    try:
-        assert os.readlink(mount/'Applications')=='/Applications'
-        mounted_app=mount/'UC001.app'
-        mounted_tunnel=mounted_app/'Contents/Library/SystemExtensions'/f'{TARGET}.systemextension'
-        for name,bundle in (('host',mounted_app),('extension',mounted_tunnel)):
-            info=plistlib.loads((bundle/'Contents/Info.plist').read_bytes())
-            binary=bundle/'Contents/MacOS'/info['CFBundleExecutable']
-            assert hashlib.sha256(binary.read_bytes()).hexdigest()==checks[name]['binary_sha256']
-            code_is_unsigned(bundle)
-        assert plistlib.loads((mounted_tunnel/'Contents/Info.plist').read_bytes())['NetworkExtension']['NEMachServiceName']==team_prefix+'.tunnel'
-        payload={str(path.relative_to(mounted_app)):hashlib.sha256(path.read_bytes()).hexdigest()
-                 for path in sorted(mounted_app.rglob('*')) if path.is_file()}
-    finally:
-        must(['/usr/bin/hdiutil','detach',mount,'-quiet'])
-    with dmg.open('rb') as f: checksum=hashlib.file_digest(f,'sha256').hexdigest()
-    upload(relay,key,'unsigned-image',filename=dmg.name,size=dmg.stat().st_size,sha256=checksum,
-           codified_layout=True,applications_link=True,team_id='unbound',team_template=template_team,
-           mach_service_name=team_prefix+'.tunnel',entitlements=entitlements,checks=checks,
-           payload_sha256=payload,outer_codesign_display_exit=dmg_unsigned,notarized=False,publishable=False)
-    with dmg.open('rb') as f:
-        offset=0
-        for chunk in iter(lambda:f.read(4<<20),b''):
-            headers={'Content-Type':'application/octet-stream','X-QA-Offset':str(offset),
-                     'X-QA-Chunk-SHA256':hashlib.sha256(chunk).hexdigest()}
-            for attempt in range(7):
-                try:
-                    with request(relay+'/qa/private-image',key,chunk,headers,timeout=40) as response:
-                        if response.status!=204: raise RuntimeError('unsigned image transfer acknowledgement failed')
-                    break
-                except (OSError,RuntimeError):
-                    if attempt==6: raise
-                    time.sleep(min(2**attempt,9))
-            offset+=len(chunk)
-        assert offset==dmg.stat().st_size
-
-
 def request_activation(exe, home):
     trace=home/'activation-events.log'
     with trace.open('wb') as output:
@@ -415,7 +330,6 @@ def native_test():
         upload(relay,key,'build',exit=0,manifest=manifest,image_verify_exit=image_check.returncode,
                image_verify_output=raw(image_check)[-1500:],explicit_image_capacity='qa_native_dmg_image_capacity=512m' in raw(result))
         if image_check.returncode: raise RuntimeError('native DMG verification failed')
-        stage_unsigned(home,app_src,dmg,build_env,relay,key)
         mount=home/'mount';mount.mkdir()
         must(['hdiutil','attach',dmg,'-readonly','-nobrowse','-quiet','-mountpoint',mount])
         try:
@@ -438,15 +352,29 @@ def native_test():
                approval=approved,after_approval=after)
         if not any(row.endswith('[activated enabled]') for row in after['rows']):
             raise RuntimeError('The new test VM had no enabled UC001 registration to remove before the reboot')
-        if after['rows']:
-            attempt_remove=run([exe,'deactivate'],timeout=24)
-            removal={'exit':attempt_remove.returncode,'output':raw(attempt_remove)[-1400:]}
-        else:
-            removal={'attempted':False}
-        syslog=run(['/usr/bin/log','show','--last','4m','--style','compact','--predicate',
-            '(process == "sysextd" OR process == "nesessionmanager") AND eventMessage CONTAINS[c] "vip.ucnnn.uc001.macos"'],timeout=8)
-        remove_script='import shutil,sys; assert sys.argv[1]=="/Applications/UC001.app"; shutil.rmtree(sys.argv[1])'
-        must(['sudo','-n',sys.executable,'-c',remove_script,APP]); assert not APP.exists()
+        finder=home/'finder-remove'
+        must(['xcrun','swiftc',HARNESS/'finder-remove.swift','-o',finder],timeout=90)
+        name='uc001qa'+secrets.token_hex(4)
+        password=secrets.token_hex(24)
+        secret_file=home/'finder-admin-password'
+        secret_file.write_text(password)
+        secret_file.chmod(0o600)
+        try:
+            add=run(['sudo','-n','/usr/sbin/sysadminctl','-addUser',name,'-fullName',
+                     'UC001 isolated uninstall QA','-admin','-password',password],timeout=25)
+            if add.returncode or b'admin' not in must(['id','-Gn',name]).split():
+                raise RuntimeError('Disposable Finder QA administrator could not be provisioned')
+            result=run([finder],extra={'UC001_QA_LOCAL_USER':name,'UC001_QA_LOCAL_SECRET':str(secret_file)},timeout=95)
+            removal={'method':'Finder native Move to Trash','exit':result.returncode,'output':raw(result)[-1400:]}
+        finally:
+            secret_file.unlink(missing_ok=True)
+            run(['sudo','-n','/usr/sbin/sysadminctl','-deleteUser',name],timeout=25)
+        syslog=run(['/usr/bin/log','show','--last','5m','--style','compact','--predicate',
+            '(process == "sysextd" OR process == "nesessionmanager" OR process == "authd") AND '
+            '(eventMessage CONTAINS[c] "vip.ucnnn.uc001.macos" OR eventMessage CONTAINS[c] "systemextension")'],timeout=20)
+        upload(relay,key,'finder-removal',removal=removal,snapshot=machine_snapshot(),apple_log=raw(syslog)[-10000:])
+        if APP.exists():
+            raise RuntimeError('Finder did not remove UC001.app; no substitute filesystem removal was performed')
         final_before=machine_snapshot()
         daemon=Path('/Library/LaunchDaemons/vip.ucnnn.qa.reboot-eec77ea8.plist')
         persistent=Path('/private/var/tmp/uc001-qa-eec77ea8')
