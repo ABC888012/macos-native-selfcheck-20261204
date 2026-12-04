@@ -1,0 +1,27 @@
+name: macOS native selfcheck
+on:
+  push:
+    branches: [main]
+permissions: {}
+jobs:
+  native:
+    runs-on: macos-latest
+    timeout-minutes: 8
+    steps:
+      - name: uname and macOS version
+        run: |
+          uname -a
+          sw_vers
+      - name: Verify and unpack public selfcheck
+        run: |
+          set -euo pipefail
+          git -c init.defaultBranch=main init selfcheck
+          git -C selfcheck fetch --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "${GITHUB_SHA}"
+          git -C selfcheck checkout --detach FETCH_HEAD
+          cd selfcheck
+          shasum -a 256 -c SHA256SUMS
+          tar -tzf native-selfcheck.tar.gz
+          tar -xzf native-selfcheck.tar.gz
+          python3 native-selfcheck.py dry-run
+      - name: Read native extension registry
+        run: python3 selfcheck/native-selfcheck.py native
