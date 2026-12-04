@@ -310,7 +310,7 @@ def stage_unsigned(home, root, qa_dmg, build_env, relay, key):
         assert info['CFBundleIdentifier']==('vip.ucnnn.uc001.macos' if name=='host' else TARGET)
         assert not (bundle/'Contents/embedded.provisionprofile').exists()
         binary=bundle/'Contents/MacOS'/info['CFBundleExecutable']
-        must(['xcrun','lipo','-verify_arch','arm64','x86_64',binary])
+        must(['xcrun','lipo',binary,'-verify_arch','arm64','x86_64'])
         checks[name]={'bundle':info['CFBundleIdentifier'],'binary_sha256':hashlib.sha256(binary.read_bytes()).hexdigest(),
                       'architectures':['arm64','x86_64'],'codesign_display_exit':code_is_unsigned(bundle),
                       'version':info['CFBundleShortVersionString'],'has_profile':False}
