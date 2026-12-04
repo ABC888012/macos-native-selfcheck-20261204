@@ -257,6 +257,30 @@ def formal_prerequisites(dmg):
                 'UCONE_MAC_DEVELOPER_ID','UCONE_MAC_TEAM_ID','UCONE_MAC_APP_PROFILE','UCONE_MAC_TUNNEL_PROFILE','UCONE_MAC_NOTARY_PROFILE')}}
 
 
+def request_activation(exe, home):
+    trace=home/'activation-events.log'
+    with trace.open('wb') as output:
+        request_process=subprocess.Popen([str(exe)],stdin=subprocess.DEVNULL,stdout=output,stderr=subprocess.STDOUT)
+        try:
+            for _ in range(28):
+                if trace.stat().st_size or request_process.poll() is not None: break
+                time.sleep(1)
+            offered=trace.read_text(errors='replace')
+            before=machine_snapshot()
+            approval_result={}
+            if '"user-approval"' in offered and request_process.poll() is None:
+                approval_result=approval(home)
+            try:
+                request_process.wait(timeout=12)
+            except subprocess.TimeoutExpired:
+                request_process.terminate()
+                request_process.wait(timeout=5)
+        finally:
+            if request_process.poll() is None:
+                request_process.kill(); request_process.wait(timeout=5)
+    return request_process.returncode,trace.read_text(errors='replace'),before,approval_result
+
+
 def native_test():
     relay=private_url(); data,key=source_input(relay)
     try:
@@ -304,13 +328,10 @@ def native_test():
         for target,entitlements in ((sysext,home/'tunnel-release-entitlements.plist'),(APP,home/'app-release-entitlements.plist')):
             must(['sudo','-n','codesign','--force','--sign','-','--entitlements',entitlements,target])
         must(['codesign','--verify','--deep','--strict',APP])
-        activate=run([exe],timeout=42); observed=raw(activate)
-        status=machine_snapshot(); approved={}
-        if '"user-approval"' in observed:
-            approved=approval(home)
+        activate,observed,status,approved=request_activation(exe,home)
         after=machine_snapshot()
         upload(relay,key,'registration',test_harness_signature='ad hoc entitlements on installed test copy',
-               activation_exit=activate.returncode,activation_output=observed[-1500:],after_activation=status,
+               activation_exit=activate,activation_output=observed[-1500:],after_activation=status,
                approval=approved,after_approval=after)
         if after['rows']:
             attempt_remove=run([exe,'deactivate'],timeout=20)
@@ -333,7 +354,7 @@ def native_test():
         must(['/usr/bin/plutil','-lint',local_plist]);must(['sudo','-n','install','-m','0644',local_plist,daemon])
         must(['sudo','-n','/bin/launchctl','bootstrap','system',daemon])
         for _ in range(35):
-            if run(['sudo','-n','/usr/bin/test','-f',persistent/'ready'],timeout=5).returncode==0:
+            if run(['sudo','-n','/bin/test','-f',persistent/'ready'],timeout=5).returncode==0:
                 break
             time.sleep(1)
         else:
