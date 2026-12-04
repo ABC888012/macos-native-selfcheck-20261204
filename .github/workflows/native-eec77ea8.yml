@@ -1,4 +1,4 @@
-name: UC001 Finder removal and same-VM reboot QA
+name: UC001 AppKit uninstall and same-VM reboot QA
 on:
   workflow_dispatch:
     inputs:
@@ -30,7 +30,7 @@ jobs:
           git init qa
           git -C qa fetch --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "${GITHUB_SHA}"
           git -C qa checkout --detach FETCH_HEAD
-      - name: Verify Finder uninstall and same-runner reboot
+      - name: Verify AppKit uninstall and same-runner reboot
         env:
           UC001_RELAY_HOST: ${{ inputs.relay_host }}
           UC001_AUDIENCE: ${{ inputs.audience }}

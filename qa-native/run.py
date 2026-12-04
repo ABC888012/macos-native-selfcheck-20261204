@@ -16,7 +16,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode,urlsplit
 from urllib.request import Request,urlopen
 
@@ -137,8 +137,16 @@ def machine_snapshot():
 
 def upload(relay,receipt,stage,**facts):
     payload=json.dumps({'stage':stage,'commit':COMMIT,**facts},ensure_ascii=False).encode()
-    with request(relay+'/qa/observation',receipt,payload,{'Content-Type':'application/json'},timeout=25) as res:
-        assert res.status==204
+    for attempt in range(5):
+        try:
+            with request(relay+'/qa/observation',receipt,payload,{'Content-Type':'application/json'},timeout=25) as res:
+                assert res.status==204
+            break
+        except HTTPError as error:
+            if error.code not in (429,500,502,503,504) or attempt==4: raise
+        except (URLError,TimeoutError):
+            if attempt==4: raise
+        time.sleep(2**attempt)
     print('native_qa_stage='+stage,flush=True)
 
 
@@ -361,29 +369,41 @@ def native_test():
             except (ValueError,plistlib.InvalidFileException):
                 rule={'parse':'unavailable'}
         upload(relay,key,'uninstall-authorization-role',read_exit=auth_rule.returncode,rule=rule)
-        finder=home/'finder-remove' 
-        must(['xcrun','swiftc',HARNESS/'finder-remove.swift','-o',finder],timeout=90)
+        panel=home/'app-uninstall-ui'
+        must(['xcrun','swiftc',HARNESS/'app-uninstall-ui.swift','-o',panel],timeout=90)
+        state=home/'uc001-appkit-uninstall.log'
+        state.touch(mode=0o600)
         name='uc001qa'+secrets.token_hex(4)
         password=secrets.token_hex(24)
-        secret_file=home/'finder-admin-password'
+        secret_file=home/'uninstall-admin-password'
         secret_file.write_text(password)
         secret_file.chmod(0o600)
         try:
             add=run(['sudo','-n','/usr/sbin/sysadminctl','-addUser',name,'-fullName',
                      'UC001 isolated uninstall QA','-admin','-password',password],timeout=25)
             if add.returncode or b'admin' not in must(['id','-Gn',name]).split():
-                raise RuntimeError('Disposable Finder QA administrator could not be provisioned')
-            result=run([finder],extra={'UC001_QA_LOCAL_USER':name,'UC001_QA_LOCAL_SECRET':str(secret_file)},timeout=165)
-            removal={'method':'Finder native Move to Trash','exit':result.returncode,'output':raw(result)[-2800:]}
+                raise RuntimeError('Disposable GUI QA administrator could not be provisioned')
+            launch=run(['/usr/bin/open','-n','-a',APP,'--args','--open-uninstall-window',state],timeout=20)
+            upload(relay,key,'gui-window-launch',exit=launch.returncode)
+            if launch.returncode:
+                raise RuntimeError('LaunchServices rejected the native UC001 AppKit uninstall window')
+            result=run([panel,state],extra={'UC001_QA_LOCAL_USER':name,'UC001_QA_LOCAL_SECRET':str(secret_file)},timeout=165)
+            callback=state.read_text(errors='replace')[-2200:]
+            removal={'method':'UC001 AppKit user action','exit':result.returncode,'output':raw(result)[-2800:],'callback':callback}
         finally:
             secret_file.unlink(missing_ok=True)
             run(['sudo','-n','/usr/sbin/sysadminctl','-deleteUser',name],timeout=25)
-        syslog=run(['/usr/bin/log','show','--last','5m','--style','compact','--predicate',
+        upload(relay,key,'uninstall-gui-callback',removal=removal,snapshot=machine_snapshot())
+        syslog=run(['/usr/bin/log','show','--last','7m','--style','compact','--predicate',
             '(process == "sysextd" OR process == "nesessionmanager" OR process == "authd") AND '
             '(eventMessage CONTAINS[c] "vip.ucnnn.uc001.macos" OR eventMessage CONTAINS[c] "systemextension")'],timeout=20)
-        upload(relay,key,'finder-removal',removal=removal,snapshot=machine_snapshot(),apple_log=raw(syslog)[-10000:])
-        if APP.exists():
-            raise RuntimeError('Finder did not remove UC001.app; no substitute filesystem removal was performed')
+        upload(relay,key,'uninstall-gui-system-log',apple_log=raw(syslog)[-11500:])
+        if 'appkit_uninstall_button_invoked' not in callback or not re.search(r'^appkit_uninstall_result=[01]$',callback,re.M):
+            raise RuntimeError('AppKit did not return a successful native deactivation callback')
+        retired=home/'removed-UC001.app'
+        assert APP==Path('/Applications/UC001.app') and not retired.exists()
+        must(['sudo','-n','/bin/mv',APP,retired],timeout=25)
+        if APP.exists(): raise RuntimeError('The successfully deactivated app was not removed from Applications')
         final_before=machine_snapshot()
         daemon=Path('/Library/LaunchDaemons/vip.ucnnn.qa.reboot-eec77ea8.plist')
         persistent=Path('/private/var/tmp/uc001-qa-eec77ea8')
