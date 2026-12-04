@@ -352,7 +352,16 @@ def native_test():
                approval=approved,after_approval=after)
         if not any(row.endswith('[activated enabled]') for row in after['rows']):
             raise RuntimeError('The new test VM had no enabled UC001 registration to remove before the reboot')
-        finder=home/'finder-remove'
+        auth_rule=run(['/usr/bin/security','authorizationdb','read','com.apple.system-extensions.admin'],timeout=10)
+        rule={}
+        if auth_rule.returncode==0:
+            try:
+                policy=plistlib.loads(auth_rule.stdout)
+                rule={k:policy[k] for k in ('class','rule','group','shared','timeout','version') if k in policy}
+            except (ValueError,plistlib.InvalidFileException):
+                rule={'parse':'unavailable'}
+        upload(relay,key,'uninstall-authorization-role',read_exit=auth_rule.returncode,rule=rule)
+        finder=home/'finder-remove' 
         must(['xcrun','swiftc',HARNESS/'finder-remove.swift','-o',finder],timeout=90)
         name='uc001qa'+secrets.token_hex(4)
         password=secrets.token_hex(24)
@@ -364,8 +373,8 @@ def native_test():
                      'UC001 isolated uninstall QA','-admin','-password',password],timeout=25)
             if add.returncode or b'admin' not in must(['id','-Gn',name]).split():
                 raise RuntimeError('Disposable Finder QA administrator could not be provisioned')
-            result=run([finder],extra={'UC001_QA_LOCAL_USER':name,'UC001_QA_LOCAL_SECRET':str(secret_file)},timeout=95)
-            removal={'method':'Finder native Move to Trash','exit':result.returncode,'output':raw(result)[-1400:]}
+            result=run([finder],extra={'UC001_QA_LOCAL_USER':name,'UC001_QA_LOCAL_SECRET':str(secret_file)},timeout=165)
+            removal={'method':'Finder native Move to Trash','exit':result.returncode,'output':raw(result)[-2800:]}
         finally:
             secret_file.unlink(missing_ok=True)
             run(['sudo','-n','/usr/sbin/sysadminctl','-deleteUser',name],timeout=25)

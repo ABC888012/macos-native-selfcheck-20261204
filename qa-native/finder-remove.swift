@@ -94,9 +94,19 @@ receipt("finder_revealed_uc001")
 key(51, flags: .maskCommand)
 receipt("finder_move_to_trash_requested")
 
+func systemWindow() -> Bool {
+    let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
+    return windows.prefix(12).contains {
+        let owner = ($0[kCGWindowOwnerName as String] as? String ?? "").lowercased()
+        return ["securityagent", "coreservicesuiagent", "authorizationhost"].contains(owner)
+    }
+}
+
 var acknowledged = false
 var submitted = false
-for _ in 0..<32 {
+var reported = Set<String>()
+let until = Date().addingTimeInterval(140)
+while Date() < until {
     if !files.fileExists(atPath: app) {
         receipt("finder_application_removed")
         exit(0)
@@ -104,26 +114,44 @@ for _ in 0..<32 {
     let observations = try recognize()
     let words = observations.map(\.text).joined(separator: " ")
     let owner = front()
-    let allowed = owner == "com.apple.finder" || owner == "com.apple.SecurityAgent" || owner == "com.apple.coreservices.uiagent"
-    if allowed && words.contains("system extension") && words.contains("cancel") {
-        if !submitted, words.contains("password"),
-           let name = observations.first(where: { $0.text == "user name:" || $0.text == "username:" || $0.text == "name:" }),
-           let pass = observations.first(where: { $0.text == "password:" }),
-           abs(name.position.midY - pass.position.midY) < 0.13 {
+    let trustedWindow = systemWindow()
+    let finderOwner = owner == "com.apple.finder"
+    let targeted = words.contains("uc001") || words.contains("system extension") ||
+        (words.contains("finder") && words.contains("trash"))
+    let known = ["uc001","system extension","trash","remove","delete","continue","password","cancel","move","allow","finder","name"]
+    let matches = known.filter { words.contains($0) }.joined(separator: ",")
+    let state = "\(owner) authWindow=\(trustedWindow) textMarkers=\(matches)"
+    if reported.insert(state).inserted { receipt("finder_dialog_state=" + state) }
+    if !submitted, targeted, trustedWindow, words.contains("password"), words.contains("cancel") {
+        let name = observations.first { ["user name","username","name"].contains($0.text.trimmingCharacters(in: CharacterSet(charactersIn: ": "))) }
+        let pass = observations.first { $0.text.trimmingCharacters(in: CharacterSet(charactersIn: ": ")) == "password" }
+        if let name, let pass, abs(name.position.midY - pass.position.midY) < 0.13 {
             let field = max(name.position.maxX, pass.position.maxX) + 0.12
             guard field < 0.83 else { exit(5) }
             click(name.position, x: field); key(0, flags: .maskCommand); type(user)
             click(pass.position, x: field); key(0, flags: .maskCommand); type(password); key(36)
             submitted = true
-            receipt("finder_system_extension_admin_prompt_submitted")
-        } else if !acknowledged, words.contains("uc001"), words.contains("remove"), !words.contains("password"),
-                  let button = observations.first(where: { ["continue", "remove", "move to trash"].contains($0.text) }) {
-            click(button.position)
-            acknowledged = true
-            receipt("finder_uc001_system_extension_prompt_confirmed")
+            receipt("finder_admin_authorization_submitted_via_labels")
+        } else if words.contains("system extension"),
+                  CGDisplayPixelsWide(CGMainDisplayID()) == 1024,
+                  CGDisplayPixelsHigh(CGMainDisplayID()) == 768 {
+            let bounds = CGDisplayBounds(CGMainDisplayID())
+            let one = CGRect(x: 515 / bounds.width, y: 1 - 325 / bounds.height, width: 0, height: 0)
+            let two = CGRect(x: 515 / bounds.width, y: 1 - 361 / bounds.height, width: 0, height: 0)
+            click(one); key(0, flags: .maskCommand); type(user)
+            click(two); key(0, flags: .maskCommand); type(password); key(36)
+            submitted = true
+            receipt("finder_admin_authorization_submitted_via_native_dialog")
         }
+    } else if !acknowledged, (finderOwner || trustedWindow), targeted, words.contains("cancel"), !words.contains("password"),
+              let button = observations.first(where: {
+                  ["continue", "remove", "move to trash", "delete", "allow", "ok"].contains($0.text)
+              }) {
+        click(button.position)
+        acknowledged = true
+        receipt("finder_targeted_confirmation_clicked")
     }
-    Thread.sleep(forTimeInterval: 0.8)
+    Thread.sleep(forTimeInterval: 0.6)
 }
 receipt("finder_removal_not_completed")
 exit(6)
