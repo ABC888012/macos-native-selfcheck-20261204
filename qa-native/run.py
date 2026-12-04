@@ -29,7 +29,11 @@ ENV={**os.environ,'GOTOOLCHAIN':'local','GOWORK':'off','GOFLAGS':'-mod=readonly'
 def run(argv,cwd=None,extra=None,timeout=60,data=None):
     env={**ENV,**(extra or {})}
     kw={'input':data} if data is not None else {'stdin':subprocess.DEVNULL}
-    return subprocess.run(list(map(str,argv)),cwd=cwd,env=env,timeout=timeout,capture_output=True,**kw)
+    try:
+        return subprocess.run(list(map(str,argv)),cwd=cwd,env=env,timeout=timeout,capture_output=True,**kw)
+    except subprocess.TimeoutExpired as error:
+        reason=f'[{Path(str(argv[0])).name} timed out after {timeout}s]'.encode()
+        return subprocess.CompletedProcess([str(argv[0])],124,error.stdout or b'',(error.stderr or b'')+b'\n'+reason)
 
 
 def raw(r):
@@ -140,18 +144,22 @@ def select_xcode(work):
 
 
 def post_boot(config_path):
-    config=json.loads(Path(config_path).read_text()); before=config['before']; after=machine_snapshot()
-    if before['vm_sha256']!=after['vm_sha256'] or before['boot_epoch']>=after['boot_epoch']:
-        raise SystemExit('Boot comparison rejected')
-    for _ in range(24):
+    config=json.loads(Path(config_path).read_text()); before=config['before']
+    for _ in range(30):
         try:
+            after=machine_snapshot()
+            if before['vm_sha256']!=after['vm_sha256'] or before['boot_epoch']>=after['boot_epoch']:
+                raise SystemExit('Boot comparison rejected')
+            if after['registry_exit']:
+                time.sleep(4)
+                continue
             upload(config['relay'],config['receipt'],'post-reboot',snapshot=after,same_vm=True,new_boot=True,
                    before_registration_count=config['registration_count'])
             Path('/Library/LaunchDaemons/vip.ucnnn.qa.reboot-eec77ea8.plist').unlink(missing_ok=True)
             Path(config_path).unlink(missing_ok=True)
             Path(__file__).unlink(missing_ok=True)
             return
-        except (OSError,ValueError): time.sleep(5)
+        except (OSError,ValueError,RuntimeError,AssertionError): time.sleep(4)
     raise SystemExit('post-reboot receipt unavailable')
 
 
@@ -250,15 +258,16 @@ def native_test():
         if '"user-approval"' in observed:
             approved=approval(home)
         after=machine_snapshot()
-        if after['rows']:
-            attempt_remove=run([exe,'deactivate'],timeout=45)
-            removal={'exit':attempt_remove.returncode,'output':raw(attempt_remove)[-1400:]}
-        else: removal={'attempted':False}
-        syslog=run(['/usr/bin/log','show','--last','5m','--style','compact','--predicate',
-            '(process == "sysextd" OR process == "nesessionmanager") AND eventMessage CONTAINS[c] "vip.ucnnn.uc001.macos"'],timeout=24)
         upload(relay,key,'registration',test_harness_signature='ad hoc entitlements on installed test copy',
                activation_exit=activate.returncode,activation_output=observed[-1500:],after_activation=status,
-               approval=approved,after_approval=after,deactivation=removal,apple_log=raw(syslog)[-7600:])
+               approval=approved,after_approval=after)
+        if after['rows']:
+            attempt_remove=run([exe,'deactivate'],timeout=20)
+            removal={'exit':attempt_remove.returncode,'output':raw(attempt_remove)[-1400:]}
+        else:
+            removal={'attempted':False}
+        syslog=run(['/usr/bin/log','show','--last','4m','--style','compact','--predicate',
+            '(process == "sysextd" OR process == "nesessionmanager") AND eventMessage CONTAINS[c] "vip.ucnnn.uc001.macos"'],timeout=8)
         remove_script='import shutil,sys; assert sys.argv[1]=="/Applications/UC001.app"; shutil.rmtree(sys.argv[1])'
         must(['sudo','-n',sys.executable,'-c',remove_script,APP]); assert not APP.exists()
         final_before=machine_snapshot()
@@ -271,10 +280,20 @@ def native_test():
         local_plist=home/'launch.plist'
         local_plist.write_bytes(plistlib.dumps({'Label':'vip.ucnnn.qa.reboot-eec77ea8','ProgramArguments':[sys.executable,str(persistent/'report.py'),'after-reboot',str(persistent/'reboot.json')], 'RunAtLoad':True}))
         must(['/usr/bin/plutil','-lint',local_plist]);must(['sudo','-n','install','-m','0644',local_plist,daemon])
-        scheduled=run(['sudo','-n','/sbin/shutdown','-r','+1','UC001 disposable runner reboot QA'],timeout=15)
-        upload(relay,key,'reboot-requested',before=final_before,shutdown_exit=scheduled.returncode,shutdown_output=raw(scheduled)[-1500:],
-               reporter_installed=True,registration_count=len(after['rows']))
-        if scheduled.returncode!=0: raise RuntimeError('runner declined reboot request')
+        shutdown_log=home/'shutdown.log'
+        with shutdown_log.open('wb') as stream:
+            child=subprocess.Popen(['sudo','-n','/sbin/shutdown','-r','+1','UC001 disposable runner reboot QA'],
+                stdin=subprocess.DEVNULL,stdout=stream,stderr=subprocess.STDOUT,start_new_session=True)
+            try:
+                child.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                pass
+        shutdown_output=shutdown_log.read_text(errors='replace')[-1500:]
+        scheduled=child.returncode==0 or (child.returncode is None and bool(re.search(r'shutdown|reboot',shutdown_output,re.I)))
+        upload(relay,key,'reboot-requested',before=final_before,shutdown_exit=child.returncode,shutdown_output=shutdown_output,
+               shutdown_scheduled=scheduled,reporter_installed=True,registration_count=len(after['rows']),
+               deactivation=removal,apple_log=raw(syslog)[-7600:])
+        if not scheduled: raise RuntimeError('runner declined reboot request')
         time.sleep(170)
         raise RuntimeError('GitHub job remained active after scheduled restart')
     except Exception as error:
