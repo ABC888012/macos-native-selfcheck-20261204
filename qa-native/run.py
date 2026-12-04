@@ -1,0 +1,288 @@
+from datetime import datetime, timezone
+import hashlib
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import plistlib
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from urllib.error import HTTPError
+from urllib.parse import urlencode,urlsplit
+from urllib.request import Request,urlopen
+
+COMMIT='eec77ea861fcb9357e53a39584ca5e9e1d82e6c5'
+TREE='41d06596e611f1d738b41d884f4bb3beb2dd6b73'
+TARGET='vip.ucnnn.uc001.macos.tunnel'
+HARNESS=Path(__file__).resolve().parent
+APP=Path('/Applications/UC001.app')
+UA='uc001-native-qualification'
+ENV={**os.environ,'GOTOOLCHAIN':'local','GOWORK':'off','GOFLAGS':'-mod=readonly'}
+
+
+def run(argv,cwd=None,extra=None,timeout=60,data=None):
+    env={**ENV,**(extra or {})}
+    kw={'input':data} if data is not None else {'stdin':subprocess.DEVNULL}
+    return subprocess.run(list(map(str,argv)),cwd=cwd,env=env,timeout=timeout,capture_output=True,**kw)
+
+
+def raw(r):
+    return (r.stdout+r.stderr).decode('utf-8',errors='replace').strip()
+
+
+def must(argv, **kwargs):
+    x=run(argv,**kwargs)
+    if x.returncode: raise RuntimeError(f'{Path(str(argv[0])).name} exited {x.returncode}: {raw(x)[-3500:]}')
+    return x.stdout
+
+
+def private_url():
+    host=os.environ['UC001_RELAY_HOST']
+    if not re.fullmatch(r'[a-z0-9-]+\.trycloudflare\.com',host): raise RuntimeError('unexpected relay hostname')
+    return 'https://'+host
+
+
+def request(url,token=None,data=None,extra=None,timeout=30):
+    h={'User-Agent':UA,**(extra or {})}
+    if token: h['Authorization']='Bearer '+token
+    return urlopen(Request(url,data=data,headers=h),timeout=timeout)
+
+
+def source_input(relay):
+    endpoint=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']; p=urlsplit(endpoint)
+    if p.scheme!='https' or not (p.hostname or '').endswith('.actions.githubusercontent.com'):
+        raise RuntimeError('invalid Actions OIDC request host')
+    q=('&' if p.query else '?')+urlencode({'audience':os.environ['UC001_AUDIENCE']})
+    sts=os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']
+    for attempt in range(25):
+        with request(endpoint+q,sts) as auth:
+            jwt=json.load(auth)['value']
+        try:
+            with request(relay+'/qa/input',jwt,b'',timeout=35) as download:
+                body=download.read(4*1024**2); receipt=download.headers['X-QA-Receipt']
+            if hashlib.sha256(body).hexdigest()!=os.environ['UC001_INPUT_SHA256']:
+                raise RuntimeError('private input checksum mismatch')
+            if not re.fullmatch(r'[A-Za-z0-9_-]{43}',receipt): raise RuntimeError('invalid receipt authorization')
+            return body,receipt
+        except HTTPError as e:
+            if e.code not in (425,429,502,503,504) or attempt==24:
+                raise RuntimeError(f'private input HTTP {e.code}') from None
+            time.sleep(4)
+
+
+def unpack(body,source):
+    with tarfile.open(fileobj=io.BytesIO(body),mode='r:gz') as archive:
+        members=archive.getmembers()
+        if sorted(m.name for m in members)!=['input.json','source.pack'] or not all(m.isfile() for m in members):
+            raise RuntimeError('unexpected input members')
+        pack=archive.extractfile('source.pack').read(); manifest=json.load(archive.extractfile('input.json'))
+    if manifest['commit']!=COMMIT or manifest['tree']!=TREE or manifest['pack_sha256']!=hashlib.sha256(pack).hexdigest():
+        raise RuntimeError('source identity differs')
+    source.mkdir()
+    must(['git','init','--quiet'],cwd=source)
+    must(['git','index-pack','--stdin'],cwd=source,data=pack)
+    must(['git','update-ref','refs/heads/main',COMMIT],cwd=source)
+    must(['git','symbolic-ref','HEAD','refs/heads/main'],cwd=source)
+    assert must(['git','rev-parse','HEAD^{tree}'],cwd=source).decode().strip()==TREE
+    seen=set()
+    for item in manifest['files']:
+        path=PurePosixPath(item['path']); oid=item['sha']; mode=item['mode']
+        if path.is_absolute() or '..' in path.parts or '.git' in path.parts or path in seen or mode not in ('100644','100755'):
+            raise RuntimeError('unsafe source member')
+        expected=must(['git','rev-parse',COMMIT+':'+str(path)],cwd=source).decode().strip()
+        if expected!=oid: raise RuntimeError('source object differs')
+        target=source.joinpath(*path.parts); target.parent.mkdir(parents=True,exist_ok=True)
+        target.write_bytes(must(['git','cat-file','blob',oid],cwd=source));target.chmod(int(mode[-3:],8))
+        seen.add(path)
+    return len(seen)
+
+
+def machine_snapshot():
+    boot=must(['/usr/sbin/sysctl','-n','kern.boottime']).decode()
+    m=re.search(r'\bsec\s*=\s*(\d+)',boot)
+    raw_id=must(['/usr/sbin/ioreg','-rd1','-c','IOPlatformExpertDevice']).decode()
+    identity=re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"',raw_id)
+    listing=run(['/usr/bin/systemextensionsctl','list'],timeout=30)
+    text=raw(listing)
+    assert m and identity
+    return {'boot_epoch':int(m[1]),'vm_sha256':hashlib.sha256(identity[1].encode()).hexdigest(),
+            'registry_exit':listing.returncode,'registry_header':text.splitlines()[0] if text else '',
+            'rows':[line.strip() for line in text.splitlines() if TARGET in line.split()],
+            'registry_error':text[-1000:] if listing.returncode else '', 'app_exists':APP.is_dir()}
+
+
+def upload(relay,receipt,stage,**facts):
+    payload=json.dumps({'stage':stage,'commit':COMMIT,**facts},ensure_ascii=False).encode()
+    with request(relay+'/qa/observation',receipt,payload,{'Content-Type':'application/json'},timeout=25) as res:
+        assert res.status==204
+    print('native_qa_stage='+stage,flush=True)
+
+
+def select_xcode(work):
+    c=work/'linker-smoke.c'; c.write_text('int main(void) { return 0; }\n')
+    paths=[None,*sorted(Path('/Applications').glob('Xcode*.app'),reverse=True)]
+    checked=[]
+    for app in paths:
+        extra={} if app is None else {'DEVELOPER_DIR':str(app/'Contents/Developer')}
+        v=run(['xcodebuild','-version'],extra=extra)
+        x=run(['xcrun','clang',c,'-Xlinker','-ld_classic','-o',work/'linker-smoke'],extra=extra)
+        checked.append({'selected':app.name if app else 'default','version':raw(v),'linker_exit':x.returncode,'linker_error':raw(x)[-650:] if x.returncode else ''})
+        if v.returncode==x.returncode==0:
+            ENV.update(extra)
+            return checked
+    raise RuntimeError('No installed Xcode allows the fixed package linker flags: '+json.dumps(checked))
+
+
+def post_boot(config_path):
+    config=json.loads(Path(config_path).read_text()); before=config['before']; after=machine_snapshot()
+    if before['vm_sha256']!=after['vm_sha256'] or before['boot_epoch']>=after['boot_epoch']:
+        raise SystemExit('Boot comparison rejected')
+    for _ in range(24):
+        try:
+            upload(config['relay'],config['receipt'],'post-reboot',snapshot=after,same_vm=True,new_boot=True,
+                   before_registration_count=config['registration_count'])
+            Path('/Library/LaunchDaemons/vip.ucnnn.qa.reboot-eec77ea8.plist').unlink(missing_ok=True)
+            Path(config_path).unlink(missing_ok=True)
+            Path(__file__).unlink(missing_ok=True)
+            return
+        except (OSError,ValueError): time.sleep(5)
+    raise SystemExit('post-reboot receipt unavailable')
+
+
+def approval(work):
+    report={}
+    link='x-apple.systempreferences:com.apple.LoginItems-Settings.extension?extensionPointIdentifier=com.apple.system_extension.network_extension.extension-point'
+    open_settings=run(['open',link]); report['settings_open_exit']=open_settings.returncode
+    ui=work/'approval-ui'; a=run(['xcrun','swiftc',HARNESS/'approval-ui.swift','-o',ui],timeout=75)
+    report['approval_probe_compile_exit']=a.returncode
+    if a.returncode: return report
+    q=run([ui],timeout=40)
+    report['approval_probe_exit']=q.returncode
+    try:
+        out=json.loads(q.stdout)
+        report.update({k:v for k,v in out.items() if type(v) is bool})
+    except ValueError: return report
+    if not report.get('uc001_press_requested') or report.get('uc001_switch_after_press'): return report
+    local=work/'admin-ui'; a=run(['xcrun','swiftc',HARNESS/'disposable-admin-ui.swift','-o',local],timeout=75)
+    report['admin_probe_compile_exit']=a.returncode
+    if a.returncode: return report
+    name='uc001qa'+secrets.token_hex(4); pw=secrets.token_hex(24)
+    secret_file=work/'local-admin-password'; secret_file.write_text(pw);secret_file.chmod(0o600)
+    try:
+        add=run(['sudo','-n','/usr/sbin/sysadminctl','-addUser',name,'-fullName','UC001 isolated QA','-admin','-password',pw],timeout=25)
+        id_result=run(['id','-Gn',name]); report['temporary_admin_created']=id_result.returncode==0 and b'admin' in id_result.stdout.split()
+        if report['temporary_admin_created']:
+            answer=run([local],extra={'UC001_QA_LOCAL_USER':name,'UC001_QA_LOCAL_SECRET':str(secret_file)},timeout=25)
+            report['normal_auth_exit']=answer.returncode
+            for v in ('verified_system_extensions_password_dialog=true','submitted_disposable_local_admin_once=true'):
+                report[v.split('=')[0]]=v in raw(answer)
+            time.sleep(6)
+    finally:
+        secret_file.unlink(missing_ok=True)
+        if run(['id',name]).returncode==0:
+            run(['sudo','-n','/usr/sbin/sysadminctl','-deleteUser',name],timeout=25)
+        report['temporary_admin_removed']=run(['id',name]).returncode!=0
+    return report
+
+
+def native_test():
+    relay=private_url(); data,key=source_input(relay)
+    try:
+        home=Path(tempfile.mkdtemp(prefix='uc001-native-',dir=os.environ['RUNNER_TEMP']))
+        checkout=home/'source'; count=unpack(data,checkout)
+        app_src=checkout/'vpn_app'; before=machine_snapshot()
+        os_version=must(['sw_vers','-productVersion']).decode().strip(); arch=must(['uname','-m']).decode().strip()
+        toolchains=select_xcode(home)
+        upload(relay,key,'runner',macos=os_version,arch=arch,boot=before,exact_source_files=count,xcode=toolchains)
+        if os_version!='26.7.2' or arch!='arm64': raise RuntimeError(f'runner different from requested {os_version}/{arch}')
+        if before['app_exists'] or before['rows']: raise RuntimeError('runner not clean')
+        fixture=run(['go','run',HARNESS/'fixture.go'],cwd=app_src,timeout=420)
+        upload(relay,key,'function',exit=fixture.returncode,output=raw(fixture)[-3000:])
+        pack=home/'native-dmg'
+        result=run([sys.executable,app_src/'scripts/build-macos.py','--output',pack],cwd=app_src,timeout=1350)
+        if result.returncode and re.search(r'HTTP Error (429|50[0234])',raw(result)):
+            pack=home/'native-dmg-retry'
+            result=run([sys.executable,app_src/'scripts/build-macos.py','--output',pack],cwd=app_src,timeout=1350)
+        if result.returncode:
+            upload(relay,key,'build',exit=result.returncode,output=raw(result)[-18000:])
+            raise RuntimeError('native DMG builder failed')
+        manifest=json.loads((pack/'macos-build.json').read_text()); dmg=pack/manifest['package']
+        assert manifest['source']==COMMIT and manifest['signing']=='ad hoc' and not manifest['notarized']
+        with dmg.open('rb') as f: checksum=hashlib.file_digest(f,'sha256').hexdigest()
+        assert checksum==manifest['sha256']
+        upload(relay,key,'build',exit=0,manifest=manifest)
+        mount=home/'mount';mount.mkdir()
+        must(['hdiutil','attach',dmg,'-readonly','-nobrowse','-quiet','-mountpoint',mount])
+        try:
+            must(['sudo','-n','ditto',mount/'UC001.app',APP])
+        finally:
+            run(['hdiutil','detach',mount,'-quiet'])
+        exe=APP/'Contents/MacOS/UC001'
+        sysext=APP/'Contents/Library/SystemExtensions'/f'{TARGET}.systemextension'
+        must(['codesign','--verify','--deep','--strict',APP])
+        app_gate=run(['spctl','--assess','--type','execute','--verbose=2',APP]); opening=run(['open','-a',APP]); pk=1
+        for _ in range(12):
+            pk=run(['pgrep','-fx',re.escape(str(exe))]).returncode
+            if pk==0: break
+            time.sleep(1)
+        native_window=run(['xcrun','swift',app_src/'macos/verify-window.swift'],timeout=70)
+        window=raw(native_window)[-2500:]
+        upload(relay,key,'installed',app_exists=APP.is_dir(),codesign_verified=True,app_gatekeeper_exit=app_gate.returncode,
+               app_gatekeeper_output=raw(app_gate)[-850:],open_exit=opening.returncode,process_found=pk==0,
+               window_probe_exit=native_window.returncode,window_probe=window,
+               app_info_id=plistlib.loads((APP/'Contents/Info.plist').read_bytes())['CFBundleIdentifier'])
+        if pk==0: run(['pkill','-TERM','-fx',re.escape(str(exe))])
+        probe=home/'extension-probe';must(['xcrun','swiftc','-swift-version','5',HARNESS/'extension-probe.swift','-o',probe],timeout=90)
+        ent_code='import pathlib,runpy,sys; m=runpy.run_path(sys.argv[1]); [m["release_entitlements"](kind,"ADHOC",pathlib.Path(sys.argv[2])) for kind in ("app","tunnel")]'
+        must([sys.executable,'-c',ent_code,app_src/'scripts/build-macos.py',home])
+        must(['sudo','-n','install','-m','0755',probe,exe])
+        for target,entitlements in ((sysext,home/'tunnel-release-entitlements.plist'),(APP,home/'app-release-entitlements.plist')):
+            must(['sudo','-n','codesign','--force','--sign','-','--entitlements',entitlements,target])
+        must(['codesign','--verify','--deep','--strict',APP])
+        activate=run([exe],timeout=42); observed=raw(activate)
+        status=machine_snapshot(); approved={}
+        if '"user-approval"' in observed:
+            approved=approval(home)
+        after=machine_snapshot()
+        if after['rows']:
+            attempt_remove=run([exe,'deactivate'],timeout=45)
+            removal={'exit':attempt_remove.returncode,'output':raw(attempt_remove)[-1400:]}
+        else: removal={'attempted':False}
+        syslog=run(['/usr/bin/log','show','--last','5m','--style','compact','--predicate',
+            '(process == "sysextd" OR process == "nesessionmanager") AND eventMessage CONTAINS[c] "vip.ucnnn.uc001.macos"'],timeout=24)
+        upload(relay,key,'registration',test_harness_signature='ad hoc entitlements on installed test copy',
+               activation_exit=activate.returncode,activation_output=observed[-1500:],after_activation=status,
+               approval=approved,after_approval=after,deactivation=removal,apple_log=raw(syslog)[-7600:])
+        remove_script='import shutil,sys; assert sys.argv[1]=="/Applications/UC001.app"; shutil.rmtree(sys.argv[1])'
+        must(['sudo','-n',sys.executable,'-c',remove_script,APP]); assert not APP.exists()
+        final_before=machine_snapshot()
+        daemon=Path('/Library/LaunchDaemons/vip.ucnnn.qa.reboot-eec77ea8.plist')
+        persistent=Path('/private/var/tmp/uc001-qa-eec77ea8')
+        must(['sudo','-n','install','-d','-m','0700',persistent]); must(['sudo','-n','install','-m','0700',__file__,persistent/'report.py'])
+        manifest_file=home/'reboot.json'
+        manifest_file.write_text(json.dumps({'before':final_before,'relay':relay,'receipt':key,'registration_count':len(after['rows'])}));manifest_file.chmod(0o600)
+        must(['sudo','-n','install','-m','0600',manifest_file,persistent/'reboot.json']);manifest_file.unlink()
+        local_plist=home/'launch.plist'
+        local_plist.write_bytes(plistlib.dumps({'Label':'vip.ucnnn.qa.reboot-eec77ea8','ProgramArguments':[sys.executable,str(persistent/'report.py'),'after-reboot',str(persistent/'reboot.json')], 'RunAtLoad':True}))
+        must(['/usr/bin/plutil','-lint',local_plist]);must(['sudo','-n','install','-m','0644',local_plist,daemon])
+        scheduled=run(['sudo','-n','/sbin/shutdown','-r','+1','UC001 disposable runner reboot QA'],timeout=15)
+        upload(relay,key,'reboot-requested',before=final_before,shutdown_exit=scheduled.returncode,shutdown_output=raw(scheduled)[-1500:],
+               reporter_installed=True,registration_count=len(after['rows']))
+        if scheduled.returncode!=0: raise RuntimeError('runner declined reboot request')
+        time.sleep(170)
+        raise RuntimeError('GitHub job remained active after scheduled restart')
+    except Exception as error:
+        try: upload(relay,key,'failure',error_type=type(error).__name__,detail=str(error)[-3000:])
+        finally: print('native QA did not complete; private server receipt carries diagnostic',flush=True)
+        raise SystemExit(1) from None
+
+
+if __name__=='__main__':
+    if len(sys.argv)==3 and sys.argv[1]=='after-reboot': post_boot(sys.argv[2])
+    else: native_test()

@@ -1,0 +1,38 @@
+name: UC001 native DMG and reboot QA
+on:
+  workflow_dispatch:
+    inputs:
+      relay_host:
+        required: true
+        type: string
+      audience:
+        required: true
+        type: string
+      input_sha256:
+        required: true
+        type: string
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  native:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - name: Set up Go 1.26.9
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.9'
+          cache: false
+      - name: Fetch the public QA harness
+        run: |
+          set -euo pipefail
+          git init qa
+          git -C qa fetch --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "${GITHUB_SHA}"
+          git -C qa checkout --detach FETCH_HEAD
+      - name: Build exact source and verify the native app
+        env:
+          UC001_RELAY_HOST: ${{ inputs.relay_host }}
+          UC001_AUDIENCE: ${{ inputs.audience }}
+          UC001_INPUT_SHA256: ${{ inputs.input_sha256 }}
+        run: python3 qa/qa-native/run.py
