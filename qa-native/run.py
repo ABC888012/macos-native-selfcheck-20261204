@@ -313,6 +313,13 @@ def native_test():
         if not os_version.startswith('15.') or arch!='arm64': raise RuntimeError(f'runner different from requested 15.x/arm64: {os_version}/{arch}')
         if before['app_exists'] or before['rows']: raise RuntimeError('runner not clean')
         upload(relay,key,'keychain-inventory',**keychain_receipt())
+        original=(app_src/'macos/app/TunnelConnection.swift').read_text()
+        instrumented=original.replace('private func authorizeExtension()', 'func authorizeExtension()').replace(
+            'nonisolated func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {}',
+            'nonisolated func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) { emitUC001QAReceipt(["event": "user-approval"]) }')
+        assert instrumented!=original and instrumented.count('emitUC001QAReceipt(["event": "user-approval"])')==1
+        verified_controller=home/'TunnelConnection.swift'; verified_controller.write_text(instrumented)
+        probe=home/'native-approval';must(['xcrun','swiftc','-swift-version','5',HARNESS/'native-approval.swift',verified_controller,'-o',probe],timeout=90)
         pack=home/'native-dmg'
         build_env=dmg_tools(home)
         result=run([sys.executable,app_src/'scripts/build-macos.py','--output',pack],cwd=app_src,extra=build_env,timeout=1350)
@@ -342,13 +349,6 @@ def native_test():
         must(['codesign','--verify','--deep','--strict',APP])
         upload(relay,key,'installed',app_exists=APP.is_dir(),codesign_verified=True,
                app_info_id=plistlib.loads((APP/'Contents/Info.plist').read_bytes())['CFBundleIdentifier'])
-        original=(app_src/'macos/app/TunnelConnection.swift').read_text()
-        instrumented=original.replace('private func authorizeExtension()', 'func authorizeExtension()').replace(
-            'nonisolated func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {}',
-            'nonisolated func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) { observe(["event": "user-approval"]) }')
-        assert instrumented!=original and instrumented.count('observe(["event": "user-approval"])')==1
-        verified_controller=home/'TunnelConnection.swift'; verified_controller.write_text(instrumented)
-        probe=home/'native-approval';must(['xcrun','swiftc','-swift-version','5',HARNESS/'native-approval.swift',verified_controller,'-o',probe],timeout=90)
         ent_code='import pathlib,runpy,sys; m=runpy.run_path(sys.argv[1]); [m["release_entitlements"](kind,"ADHOC",pathlib.Path(sys.argv[2])) for kind in ("app","tunnel")]'
         must([sys.executable,'-c',ent_code,app_src/'scripts/build-macos.py',home])
         must(['sudo','-n','install','-m','0755',probe,exe])

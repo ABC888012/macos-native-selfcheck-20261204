@@ -2,24 +2,24 @@ import Darwin
 import Foundation
 import SystemExtensions
 
-func observe(_ object: [String: Any]) {
+func emitUC001QAReceipt(_ object: [String: Any]) {
     print(String(decoding: try! JSONSerialization.data(withJSONObject: object), as: UTF8.self))
     fflush(stdout)
 }
 
 private final class Removal: NSObject, OSSystemExtensionRequestDelegate {
     func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
-        observe(["event": "removal-needs-approval"])
+        emitUC001QAReceipt(["event": "removal-needs-approval"])
     }
 
     func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {
-        observe(["event": "removal-result", "result": result.rawValue])
+        emitUC001QAReceipt(["event": "removal-result", "result": result.rawValue])
         exit(0)
     }
 
     func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
         let failure = error as NSError
-        observe(["event": "removal-error", "domain": failure.domain, "code": failure.code,
+        emitUC001QAReceipt(["event": "removal-error", "domain": failure.domain, "code": failure.code,
                  "description": failure.localizedDescription])
         exit(1)
     }
@@ -43,15 +43,15 @@ struct Qualification {
             OSSystemExtensionManager.shared.submitRequest(request)
             try? await Task.sleep(nanoseconds: 20_000_000_000)
             withExtendedLifetime(delegate) {}
-            observe(["event": "removal-timeout"])
+            emitUC001QAReceipt(["event": "removal-timeout"])
             exit(2)
         }
         do {
             try await TunnelConnection.shared.authorizeExtension()
-            observe(["event": "product-activation-completed"])
+            emitUC001QAReceipt(["event": "product-activation-completed"])
         } catch {
             let failure = error as NSError
-            observe(["event": "product-activation-error", "domain": failure.domain, "code": failure.code,
+            emitUC001QAReceipt(["event": "product-activation-error", "domain": failure.domain, "code": failure.code,
                      "description": failure.localizedDescription])
             exit(1)
         }
