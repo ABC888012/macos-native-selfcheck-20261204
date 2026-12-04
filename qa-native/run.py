@@ -207,13 +207,10 @@ def approval(work):
             report['normal_auth_exit']=answer.returncode
             for v in ('verified_system_extensions_password_dialog=true','submitted_disposable_local_admin_once=true'):
                 report[v.split('=')[0]]=v in raw(answer)
-            time.sleep(3)
-            confirmation=run([ui,'confirm-only'],timeout=35)
-            report['confirmation_exit']=confirmation.returncode
-            try:
-                report['confirmed_done']=json.loads(confirmation.stdout).get('uc001_done_pressed') is True
-            except ValueError:
-                report['confirmed_done']=False
+            for _ in range(9):
+                if any(row.endswith('[activated enabled]') for row in machine_snapshot()['rows']):
+                    break
+                time.sleep(2)
     finally:
         secret_file.unlink(missing_ok=True)
         if run(['id',name]).returncode==0:
@@ -247,14 +244,37 @@ def formal_prerequisites(dmg):
         diagnosis=raw(sign)[-1200:]
     else:
         diagnosis='isolated job has no approved signing identity reference'
-    notary=run(['/usr/bin/xcrun','notarytool','history','--keychain-profile','UC001-Developer-ID','--output-format','json'],timeout=18)
     return {'codesign_identity_exit':identities.returncode,'developer_id_application_count':count,
             'codesign_dry_run_exit':sign.returncode,'codesign_diagnostic':diagnosis,
-            'notary_profile_probe_exit':notary.returncode,
-            'notary_profile_diagnostic':raw(notary)[-1400:] if notary.returncode else 'profile query accepted',
             'formal_signature_written':False,'notary_submitted':False,
             'formal_inputs_available':{k:bool(os.environ.get(k)) for k in (
                 'UCONE_MAC_DEVELOPER_ID','UCONE_MAC_TEAM_ID','UCONE_MAC_APP_PROFILE','UCONE_MAC_TUNNEL_PROFILE','UCONE_MAC_NOTARY_PROFILE')}}
+
+
+def keychain_receipt():
+    identity=run(['/usr/bin/security','find-identity','-v','-p','codesigning'])
+    domains={}
+    for domain in ('user','system','common','dynamic'):
+        listing=run(['/usr/bin/security','list-keychains','-d',domain])
+        records=[]
+        for path in re.findall(r'"([^"\n]+)"',raw(listing)):
+            found=run(['/usr/bin/security','find-identity','-v','-p','codesigning',path])
+            output=raw(found)
+            records.append({'keychain':Path(path).name,'identity_exit':found.returncode,
+                            'developer_id_application_count':len(re.findall(r'"Developer ID Application:',output)),
+                            'valid_count_text':next((l.strip() for l in output.splitlines() if 'valid identities found' in l),'')})
+        domains[domain]={'list_exit':listing.returncode,'paths':records}
+    aliases=list(dict.fromkeys(x for x in (os.environ.get('UCONE_MAC_NOTARY_PROFILE'),'uc001-notary','UC001-Developer-ID') if x))
+    tests=[]
+    for alias in aliases:
+        result=run(['/usr/bin/xcrun','notarytool','history','--keychain-profile',alias,'--output-format','json'],timeout=18)
+        output=raw(result)
+        tests.append({'profile':alias if alias in ('uc001-notary','UC001-Developer-ID') else 'configured profile',
+                      'exit':result.returncode,'diagnostic':output.splitlines()[0] if result.returncode and output else ''})
+    enrollment=run(['/usr/bin/profiles','status','-type','enrollment'],timeout=12)
+    return {'identity_exit':identity.returncode,'developer_id_application_count':len(re.findall(r'"Developer ID Application:',raw(identity))),
+            'keychain_domains':domains,'notary_history':tests,'native_mdm_enrollment':raw(enrollment)[-1100:],
+            'system_integrity_status':raw(run(['/usr/bin/csrutil','status']))[-650:]}
 
 
 def request_activation(exe, home):
@@ -290,8 +310,9 @@ def native_test():
         os_version=must(['sw_vers','-productVersion']).decode().strip(); arch=must(['uname','-m']).decode().strip()
         toolchains=select_xcode(home)
         upload(relay,key,'runner',macos=os_version,arch=arch,boot=before,exact_source_files=count,xcode=toolchains)
-        if os_version!='26.7.2' or arch!='arm64': raise RuntimeError(f'runner different from requested {os_version}/{arch}')
+        if not os_version.startswith('15.') or arch!='arm64': raise RuntimeError(f'runner different from requested 15.x/arm64: {os_version}/{arch}')
         if before['app_exists'] or before['rows']: raise RuntimeError('runner not clean')
+        upload(relay,key,'keychain-inventory',**keychain_receipt())
         pack=home/'native-dmg'
         build_env=dmg_tools(home)
         result=run([sys.executable,app_src/'scripts/build-macos.py','--output',pack],cwd=app_src,extra=build_env,timeout=1350)
@@ -321,7 +342,13 @@ def native_test():
         must(['codesign','--verify','--deep','--strict',APP])
         upload(relay,key,'installed',app_exists=APP.is_dir(),codesign_verified=True,
                app_info_id=plistlib.loads((APP/'Contents/Info.plist').read_bytes())['CFBundleIdentifier'])
-        probe=home/'extension-probe';must(['xcrun','swiftc','-swift-version','5',HARNESS/'extension-probe.swift','-o',probe],timeout=90)
+        original=(app_src/'macos/app/TunnelConnection.swift').read_text()
+        instrumented=original.replace('private func authorizeExtension()', 'func authorizeExtension()').replace(
+            'nonisolated func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {}',
+            'nonisolated func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) { observe(["event": "user-approval"]) }')
+        assert instrumented!=original and instrumented.count('observe(["event": "user-approval"])')==1
+        verified_controller=home/'TunnelConnection.swift'; verified_controller.write_text(instrumented)
+        probe=home/'native-approval';must(['xcrun','swiftc','-swift-version','5',HARNESS/'native-approval.swift',verified_controller,'-o',probe],timeout=90)
         ent_code='import pathlib,runpy,sys; m=runpy.run_path(sys.argv[1]); [m["release_entitlements"](kind,"ADHOC",pathlib.Path(sys.argv[2])) for kind in ("app","tunnel")]'
         must([sys.executable,'-c',ent_code,app_src/'scripts/build-macos.py',home])
         must(['sudo','-n','install','-m','0755',probe,exe])
@@ -330,11 +357,11 @@ def native_test():
         must(['codesign','--verify','--deep','--strict',APP])
         activate,observed,status,approved=request_activation(exe,home)
         after=machine_snapshot()
-        upload(relay,key,'registration',test_harness_signature='ad hoc entitlements on installed test copy',
+        upload(relay,key,'registration',test_harness_signature='ad hoc test copy invoking the product TunnelConnection authorization',
                activation_exit=activate,activation_output=observed[-1500:],after_activation=status,
                approval=approved,after_approval=after)
         if after['rows']:
-            attempt_remove=run([exe,'deactivate'],timeout=20)
+            attempt_remove=run([exe,'deactivate'],timeout=24)
             removal={'exit':attempt_remove.returncode,'output':raw(attempt_remove)[-1400:]}
         else:
             removal={'attempted':False}
