@@ -1,4 +1,6 @@
 from datetime import datetime, timezone
+import base64
+import binascii
 import hashlib
 import io
 import json
@@ -68,16 +70,26 @@ def source_input(relay):
         with request(endpoint+q,sts) as auth:
             jwt=json.load(auth)['value']
         try:
-            with request(relay+'/qa/input',jwt,b'',timeout=35) as download:
-                body=download.read(4*1024**2); receipt=download.headers['X-QA-Receipt']
-            if hashlib.sha256(body).hexdigest()!=os.environ['UC001_INPUT_SHA256']:
-                raise RuntimeError('private input checksum mismatch')
-            if not re.fullmatch(r'[A-Za-z0-9_-]{43}',receipt): raise RuntimeError('invalid receipt authorization')
+            with request(relay+'/qa/input',jwt,b'',{'Accept-Encoding':'identity'},timeout=35) as download:
+                wire=download.read(4*1024**2+1); receipt=download.headers['X-QA-Receipt']
+                advertised_sha=download.headers.get('X-QA-Payload-SHA256','')
+                advertised_bytes=download.headers.get('X-QA-Payload-Bytes','')
+            expected=os.environ['UC001_INPUT_SHA256']
+            if advertised_sha!=expected or not re.fullmatch(r'\d{1,7}',advertised_bytes):
+                raise ValueError('invalid input framing metadata')
+            body=base64.b64decode(wire,validate=True)
+            if len(body)!=int(advertised_bytes) or hashlib.sha256(body).hexdigest()!=expected:
+                raise ValueError('private input checksum mismatch')
+            if not re.fullmatch(r'[A-Za-z0-9_-]{43}',receipt): raise ValueError('invalid receipt authorization')
             return body,receipt
         except HTTPError as e:
             if e.code not in (425,429,502,503,504) or attempt==24:
                 raise RuntimeError(f'private input HTTP {e.code}') from None
             time.sleep(4)
+        except (ValueError,KeyError,binascii.Error,OSError) as e:
+            if attempt==24: raise RuntimeError('source transfer failed integrity checks on retry') from None
+            print('retrying_private_source_transfer='+type(e).__name__,flush=True)
+            time.sleep(3)
 
 
 def unpack(body,source):
