@@ -8,6 +8,7 @@ import os
 from pathlib import Path, PurePosixPath
 import plistlib
 import re
+import runpy
 import secrets
 import shutil
 import subprocess
@@ -130,6 +131,7 @@ def machine_snapshot():
     return {'boot_epoch':int(m[1]),'vm_sha256':hashlib.sha256(identity[1].encode()).hexdigest(),
             'registry_exit':listing.returncode,'registry_header':text.splitlines()[0] if text else '',
             'rows':[line.strip() for line in text.splitlines() if TARGET in line.split()],
+            'registry_stdout':text if not listing.returncode else '',
             'registry_error':text[-1000:] if listing.returncode else '', 'app_exists':APP.is_dir()}
 
 
@@ -158,7 +160,8 @@ def select_xcode(work):
 def post_boot(config_path):
     config_path=Path(config_path)
     config=json.loads(config_path.read_text()); before=config['before']
-    for _ in range(30):
+    deadline=time.monotonic()+46*60
+    while time.monotonic()<deadline:
         try:
             after=machine_snapshot()
             if before['vm_sha256']!=after['vm_sha256'] or before['boot_epoch']>after['boot_epoch']:
@@ -236,21 +239,6 @@ exec /usr/bin/hdiutil "$@"
     return {'PATH':str(directory)+os.pathsep+os.environ['PATH']}
 
 
-def formal_prerequisites(dmg):
-    identities=run(['/usr/bin/security','find-identity','-v','-p','codesigning'])
-    count=len(re.findall(r'"Developer ID Application:',raw(identities)))
-    sign=run(['/usr/bin/codesign','--dryrun','--force','--sign','Developer ID Application',dmg],timeout=18)
-    if not count:
-        diagnosis=raw(sign)[-1200:]
-    else:
-        diagnosis='isolated job has no approved signing identity reference'
-    return {'codesign_identity_exit':identities.returncode,'developer_id_application_count':count,
-            'codesign_dry_run_exit':sign.returncode,'codesign_diagnostic':diagnosis,
-            'formal_signature_written':False,'notary_submitted':False,
-            'formal_inputs_available':{k:bool(os.environ.get(k)) for k in (
-                'UCONE_MAC_DEVELOPER_ID','UCONE_MAC_TEAM_ID','UCONE_MAC_APP_PROFILE','UCONE_MAC_TUNNEL_PROFILE','UCONE_MAC_NOTARY_PROFILE')}}
-
-
 def keychain_receipt():
     identity=run(['/usr/bin/security','find-identity','-v','-p','codesigning'])
     domains={}
@@ -275,6 +263,96 @@ def keychain_receipt():
     return {'identity_exit':identity.returncode,'developer_id_application_count':len(re.findall(r'"Developer ID Application:',raw(identity))),
             'keychain_domains':domains,'notary_history':tests,'native_mdm_enrollment':raw(enrollment)[-1100:],
             'system_integrity_status':raw(run(['/usr/bin/csrutil','status']))[-650:]}
+
+
+def stage_unsigned(home, root, qa_dmg, build_env, relay, key):
+    folder=home/'unsigned-image-source'; folder.mkdir()
+    mount=home/'unsigned-source-mount'; mount.mkdir()
+    must(['/usr/bin/hdiutil','attach',qa_dmg,'-readonly','-nobrowse','-quiet','-mountpoint',mount])
+    try:
+        must(['/usr/bin/ditto',mount/'UC001.app',folder/'UC001.app'])
+    finally:
+        must(['/usr/bin/hdiutil','detach',mount,'-quiet'])
+    app=folder/'UC001.app'
+    tunnel=app/'Contents/Library/SystemExtensions'/f'{TARGET}.systemextension'
+    targets={'host':app,'extension':tunnel}
+    template_team='__UCONE_TEAM_ID__'
+    team_prefix=f'{template_team}.vip.ucnnn.uc001.macos'
+    for target in (tunnel,app):
+        must(['/usr/bin/codesign','--remove-signature',target])
+        signature_dir=target/'Contents/_CodeSignature'
+        if signature_dir.exists(): shutil.rmtree(signature_dir)
+    tunnel_info=tunnel/'Contents/Info.plist'
+    properties=plistlib.loads(tunnel_info.read_bytes())
+    properties['NetworkExtension']['NEMachServiceName']=team_prefix+'.tunnel'
+    tunnel_info.write_bytes(plistlib.dumps(properties,sort_keys=True))
+    (folder/'Applications').symlink_to('/Applications')
+    helpers=runpy.run_path(str(root/'scripts/build-macos.py'))
+    entitlements={}
+    for name, label in (('host','app'),('extension','tunnel')):
+        path=helpers['release_entitlements'](label,template_team,home)
+        entitlements[name]=plistlib.loads(path.read_bytes())
+    assert entitlements['host']['com.apple.developer.system-extension.install'] is True
+    group='com.apple.security.application-groups'; team_id='com.apple.developer.team-identifier'
+    network='com.apple.developer.networking.networkextension'
+    for values in entitlements.values():
+        assert values[group]==[team_prefix] and values[team_id]==template_team
+        assert values[network]==['packet-tunnel-provider-systemextension']
+    checks={}
+    def code_is_unsigned(path):
+        result=run(['/usr/bin/codesign','--display','--verbose=4',path])
+        diagnosis=raw(result)
+        assert result.returncode!=0 and 'not signed at all' in diagnosis, diagnosis[-2000:]
+        return result.returncode
+    for name,bundle in targets.items():
+        info=plistlib.loads((bundle/'Contents/Info.plist').read_bytes())
+        assert info['CFBundleShortVersionString']=='0.1.0'
+        assert info['CFBundleIdentifier']==('vip.ucnnn.uc001.macos' if name=='host' else TARGET)
+        assert not (bundle/'Contents/embedded.provisionprofile').exists()
+        binary=bundle/'Contents/MacOS'/info['CFBundleExecutable']
+        must(['xcrun','lipo','-verify_arch','arm64','x86_64',binary])
+        checks[name]={'bundle':info['CFBundleIdentifier'],'binary_sha256':hashlib.sha256(binary.read_bytes()).hexdigest(),
+                      'architectures':['arm64','x86_64'],'codesign_display_exit':code_is_unsigned(bundle),
+                      'version':info['CFBundleShortVersionString'],'has_profile':False}
+    dmg=home/'uc001-0.1.0-unsigned.dmg'
+    must(['hdiutil','create','-format','UDZO','-volname','UC001','-srcfolder',folder,dmg],extra=build_env,timeout=240)
+    must(['/usr/bin/hdiutil','verify',dmg],timeout=150)
+    dmg_unsigned=code_is_unsigned(dmg)
+    must(['/usr/bin/hdiutil','attach',dmg,'-readonly','-nobrowse','-quiet','-mountpoint',mount])
+    try:
+        assert os.readlink(mount/'Applications')=='/Applications'
+        mounted_app=mount/'UC001.app'
+        mounted_tunnel=mounted_app/'Contents/Library/SystemExtensions'/f'{TARGET}.systemextension'
+        for name,bundle in (('host',mounted_app),('extension',mounted_tunnel)):
+            info=plistlib.loads((bundle/'Contents/Info.plist').read_bytes())
+            binary=bundle/'Contents/MacOS'/info['CFBundleExecutable']
+            assert hashlib.sha256(binary.read_bytes()).hexdigest()==checks[name]['binary_sha256']
+            code_is_unsigned(bundle)
+        assert plistlib.loads((mounted_tunnel/'Contents/Info.plist').read_bytes())['NetworkExtension']['NEMachServiceName']==team_prefix+'.tunnel'
+        payload={str(path.relative_to(mounted_app)):hashlib.sha256(path.read_bytes()).hexdigest()
+                 for path in sorted(mounted_app.rglob('*')) if path.is_file()}
+    finally:
+        must(['/usr/bin/hdiutil','detach',mount,'-quiet'])
+    with dmg.open('rb') as f: checksum=hashlib.file_digest(f,'sha256').hexdigest()
+    upload(relay,key,'unsigned-image',filename=dmg.name,size=dmg.stat().st_size,sha256=checksum,
+           codified_layout=True,applications_link=True,team_id='unbound',team_template=template_team,
+           mach_service_name=team_prefix+'.tunnel',entitlements=entitlements,checks=checks,
+           payload_sha256=payload,outer_codesign_display_exit=dmg_unsigned,notarized=False,publishable=False)
+    with dmg.open('rb') as f:
+        offset=0
+        for chunk in iter(lambda:f.read(4<<20),b''):
+            headers={'Content-Type':'application/octet-stream','X-QA-Offset':str(offset),
+                     'X-QA-Chunk-SHA256':hashlib.sha256(chunk).hexdigest()}
+            for attempt in range(7):
+                try:
+                    with request(relay+'/qa/private-image',key,chunk,headers,timeout=40) as response:
+                        if response.status!=204: raise RuntimeError('unsigned image transfer acknowledgement failed')
+                    break
+                except (OSError,RuntimeError):
+                    if attempt==6: raise
+                    time.sleep(min(2**attempt,9))
+            offset+=len(chunk)
+        assert offset==dmg.stat().st_size
 
 
 def request_activation(exe, home):
@@ -337,7 +415,7 @@ def native_test():
         upload(relay,key,'build',exit=0,manifest=manifest,image_verify_exit=image_check.returncode,
                image_verify_output=raw(image_check)[-1500:],explicit_image_capacity='qa_native_dmg_image_capacity=512m' in raw(result))
         if image_check.returncode: raise RuntimeError('native DMG verification failed')
-        upload(relay,key,'formal-signing',**formal_prerequisites(dmg))
+        stage_unsigned(home,app_src,dmg,build_env,relay,key)
         mount=home/'mount';mount.mkdir()
         must(['hdiutil','attach',dmg,'-readonly','-nobrowse','-quiet','-mountpoint',mount])
         try:
@@ -347,8 +425,6 @@ def native_test():
         exe=APP/'Contents/MacOS/UC001'
         sysext=APP/'Contents/Library/SystemExtensions'/f'{TARGET}.systemextension'
         must(['codesign','--verify','--deep','--strict',APP])
-        upload(relay,key,'installed',app_exists=APP.is_dir(),codesign_verified=True,
-               app_info_id=plistlib.loads((APP/'Contents/Info.plist').read_bytes())['CFBundleIdentifier'])
         ent_code='import pathlib,runpy,sys; m=runpy.run_path(sys.argv[1]); [m["release_entitlements"](kind,"ADHOC",pathlib.Path(sys.argv[2])) for kind in ("app","tunnel")]'
         must([sys.executable,'-c',ent_code,app_src/'scripts/build-macos.py',home])
         must(['sudo','-n','install','-m','0755',probe,exe])
@@ -357,9 +433,11 @@ def native_test():
         must(['codesign','--verify','--deep','--strict',APP])
         activate,observed,status,approved=request_activation(exe,home)
         after=machine_snapshot()
-        upload(relay,key,'registration',test_harness_signature='ad hoc test copy invoking the product TunnelConnection authorization',
+        upload(relay,key,'reboot-setup',test_harness_signature='ad hoc, only for establishing an existing registration on this VM',
                activation_exit=activate,activation_output=observed[-1500:],after_activation=status,
                approval=approved,after_approval=after)
+        if not any(row.endswith('[activated enabled]') for row in after['rows']):
+            raise RuntimeError('The new test VM had no enabled UC001 registration to remove before the reboot')
         if after['rows']:
             attempt_remove=run([exe,'deactivate'],timeout=24)
             removal={'exit':attempt_remove.returncode,'output':raw(attempt_remove)[-1400:]}
@@ -400,8 +478,10 @@ def native_test():
                shutdown_scheduled=scheduled,reporter_installed=True,registration_count=len(after['rows']),
                deactivation=removal,apple_log=raw(syslog)[-7600:])
         if not scheduled: raise RuntimeError('runner declined reboot request')
-        time.sleep(170)
-        raise RuntimeError('GitHub job remained active after scheduled restart')
+        deadline=time.monotonic()+44*60
+        while time.monotonic()<deadline:
+            time.sleep(15)
+        raise RuntimeError('Runner did not complete the scheduled restart within the observation window')
     except Exception as error:
         try: upload(relay,key,'failure',error_type=type(error).__name__,detail=str(error)[-3000:])
         finally: print('native QA did not complete; private server receipt carries diagnostic',flush=True)

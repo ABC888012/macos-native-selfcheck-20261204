@@ -1,4 +1,4 @@
-name: UC001 native system approval and release identity QA
+name: UC001 long-window reboot and unsigned release QA
 on:
   workflow_dispatch:
     inputs:
@@ -17,7 +17,7 @@ permissions:
 jobs:
   native:
     runs-on: macos-15
-    timeout-minutes: 24
+    timeout-minutes: 55
     steps:
       - name: Set up Go 1.26.9
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
@@ -30,7 +30,7 @@ jobs:
           git init qa
           git -C qa fetch --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "${GITHUB_SHA}"
           git -C qa checkout --detach FETCH_HEAD
-      - name: Verify extension approval and same-runner reboot
+      - name: Prepare the private unsigned DMG and verify same-runner reboot
         env:
           UC001_RELAY_HOST: ${{ inputs.relay_host }}
           UC001_AUDIENCE: ${{ inputs.audience }}
