@@ -1,4 +1,4 @@
-name: UC001 native DMG and reboot QA
+name: UC001 extension approval and reboot QA
 on:
   workflow_dispatch:
     inputs:
@@ -17,7 +17,7 @@ permissions:
 jobs:
   native:
     runs-on: macos-26
-    timeout-minutes: 40
+    timeout-minutes: 22
     steps:
       - name: Set up Go 1.26.9
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
@@ -30,7 +30,7 @@ jobs:
           git init qa
           git -C qa fetch --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" "${GITHUB_SHA}"
           git -C qa checkout --detach FETCH_HEAD
-      - name: Build exact source and verify the native app
+      - name: Verify extension approval and same-runner reboot
         env:
           UC001_RELAY_HOST: ${{ inputs.relay_host }}
           UC001_AUDIENCE: ${{ inputs.audience }}

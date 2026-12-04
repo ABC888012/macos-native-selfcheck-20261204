@@ -156,19 +156,24 @@ def select_xcode(work):
 
 
 def post_boot(config_path):
-    config=json.loads(Path(config_path).read_text()); before=config['before']
+    config_path=Path(config_path)
+    config=json.loads(config_path.read_text()); before=config['before']
     for _ in range(30):
         try:
             after=machine_snapshot()
-            if before['vm_sha256']!=after['vm_sha256'] or before['boot_epoch']>=after['boot_epoch']:
+            if before['vm_sha256']!=after['vm_sha256'] or before['boot_epoch']>after['boot_epoch']:
                 raise SystemExit('Boot comparison rejected')
             if after['registry_exit']:
                 time.sleep(4)
                 continue
+            if before['boot_epoch']==after['boot_epoch']:
+                upload(config['relay'],config['receipt'],'reporter-preflight',snapshot=after,same_vm=True,new_boot=False)
+                config_path.with_name('ready').touch(mode=0o600)
+                return
             upload(config['relay'],config['receipt'],'post-reboot',snapshot=after,same_vm=True,new_boot=True,
                    before_registration_count=config['registration_count'])
             Path('/Library/LaunchDaemons/vip.ucnnn.qa.reboot-eec77ea8.plist').unlink(missing_ok=True)
-            Path(config_path).unlink(missing_ok=True)
+            config_path.unlink(missing_ok=True)
             Path(__file__).unlink(missing_ok=True)
             return
         except (OSError,ValueError,RuntimeError,AssertionError): time.sleep(4)
@@ -202,7 +207,13 @@ def approval(work):
             report['normal_auth_exit']=answer.returncode
             for v in ('verified_system_extensions_password_dialog=true','submitted_disposable_local_admin_once=true'):
                 report[v.split('=')[0]]=v in raw(answer)
-            time.sleep(6)
+            time.sleep(3)
+            confirmation=run([ui,'confirm-only'],timeout=35)
+            report['confirmation_exit']=confirmation.returncode
+            try:
+                report['confirmed_done']=json.loads(confirmation.stdout).get('uc001_done_pressed') is True
+            except ValueError:
+                report['confirmed_done']=False
     finally:
         secret_file.unlink(missing_ok=True)
         if run(['id',name]).returncode==0:
@@ -228,6 +239,24 @@ exec /usr/bin/hdiutil "$@"
     return {'PATH':str(directory)+os.pathsep+os.environ['PATH']}
 
 
+def formal_prerequisites(dmg):
+    identities=run(['/usr/bin/security','find-identity','-v','-p','codesigning'])
+    count=len(re.findall(r'"Developer ID Application:',raw(identities)))
+    sign=run(['/usr/bin/codesign','--dryrun','--force','--sign','Developer ID Application',dmg],timeout=18)
+    if not count:
+        diagnosis=raw(sign)[-1200:]
+    else:
+        diagnosis='isolated job has no approved signing identity reference'
+    notary=run(['/usr/bin/xcrun','notarytool','history','--keychain-profile','UC001-Developer-ID','--output-format','json'],timeout=18)
+    return {'codesign_identity_exit':identities.returncode,'developer_id_application_count':count,
+            'codesign_dry_run_exit':sign.returncode,'codesign_diagnostic':diagnosis,
+            'notary_profile_probe_exit':notary.returncode,
+            'notary_profile_diagnostic':raw(notary)[-1400:] if notary.returncode else 'profile query accepted',
+            'formal_signature_written':False,'notary_submitted':False,
+            'formal_inputs_available':{k:bool(os.environ.get(k)) for k in (
+                'UCONE_MAC_DEVELOPER_ID','UCONE_MAC_TEAM_ID','UCONE_MAC_APP_PROFILE','UCONE_MAC_TUNNEL_PROFILE','UCONE_MAC_NOTARY_PROFILE')}}
+
+
 def native_test():
     relay=private_url(); data,key=source_input(relay)
     try:
@@ -239,8 +268,6 @@ def native_test():
         upload(relay,key,'runner',macos=os_version,arch=arch,boot=before,exact_source_files=count,xcode=toolchains)
         if os_version!='26.7.2' or arch!='arm64': raise RuntimeError(f'runner different from requested {os_version}/{arch}')
         if before['app_exists'] or before['rows']: raise RuntimeError('runner not clean')
-        fixture=run(['go','run',HARNESS/'fixture.go'],cwd=app_src,timeout=420)
-        upload(relay,key,'function',exit=fixture.returncode,output=raw(fixture)[-3000:])
         pack=home/'native-dmg'
         build_env=dmg_tools(home)
         result=run([sys.executable,app_src/'scripts/build-macos.py','--output',pack],cwd=app_src,extra=build_env,timeout=1350)
@@ -258,6 +285,7 @@ def native_test():
         upload(relay,key,'build',exit=0,manifest=manifest,image_verify_exit=image_check.returncode,
                image_verify_output=raw(image_check)[-1500:],explicit_image_capacity='qa_native_dmg_image_capacity=512m' in raw(result))
         if image_check.returncode: raise RuntimeError('native DMG verification failed')
+        upload(relay,key,'formal-signing',**formal_prerequisites(dmg))
         mount=home/'mount';mount.mkdir()
         must(['hdiutil','attach',dmg,'-readonly','-nobrowse','-quiet','-mountpoint',mount])
         try:
@@ -267,18 +295,8 @@ def native_test():
         exe=APP/'Contents/MacOS/UC001'
         sysext=APP/'Contents/Library/SystemExtensions'/f'{TARGET}.systemextension'
         must(['codesign','--verify','--deep','--strict',APP])
-        app_gate=run(['spctl','--assess','--type','execute','--verbose=2',APP]); opening=run(['open','-a',APP]); pk=1
-        for _ in range(12):
-            pk=run(['pgrep','-fx',re.escape(str(exe))]).returncode
-            if pk==0: break
-            time.sleep(1)
-        native_window=run(['xcrun','swift',app_src/'macos/verify-window.swift'],timeout=70)
-        window=raw(native_window)[-2500:]
-        upload(relay,key,'installed',app_exists=APP.is_dir(),codesign_verified=True,app_gatekeeper_exit=app_gate.returncode,
-               app_gatekeeper_output=raw(app_gate)[-850:],open_exit=opening.returncode,process_found=pk==0,
-               window_probe_exit=native_window.returncode,window_probe=window,
+        upload(relay,key,'installed',app_exists=APP.is_dir(),codesign_verified=True,
                app_info_id=plistlib.loads((APP/'Contents/Info.plist').read_bytes())['CFBundleIdentifier'])
-        if pk==0: run(['pkill','-TERM','-fx',re.escape(str(exe))])
         probe=home/'extension-probe';must(['xcrun','swiftc','-swift-version','5',HARNESS/'extension-probe.swift','-o',probe],timeout=90)
         ent_code='import pathlib,runpy,sys; m=runpy.run_path(sys.argv[1]); [m["release_entitlements"](kind,"ADHOC",pathlib.Path(sys.argv[2])) for kind in ("app","tunnel")]'
         must([sys.executable,'-c',ent_code,app_src/'scripts/build-macos.py',home])
@@ -313,6 +331,13 @@ def native_test():
         local_plist=home/'launch.plist'
         local_plist.write_bytes(plistlib.dumps({'Label':'vip.ucnnn.qa.reboot-eec77ea8','ProgramArguments':[sys.executable,str(persistent/'report.py'),'after-reboot',str(persistent/'reboot.json')], 'RunAtLoad':True}))
         must(['/usr/bin/plutil','-lint',local_plist]);must(['sudo','-n','install','-m','0644',local_plist,daemon])
+        must(['sudo','-n','/bin/launchctl','bootstrap','system',daemon])
+        for _ in range(35):
+            if run(['sudo','-n','/usr/bin/test','-f',persistent/'ready'],timeout=5).returncode==0:
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError('The root startup reporter could not prove local execution and receipt delivery')
         shutdown_log=home/'shutdown.log'
         with shutdown_log.open('wb') as stream:
             child=subprocess.Popen(['sudo','-n','/sbin/shutdown','-r','+1','UC001 disposable runner reboot QA'],

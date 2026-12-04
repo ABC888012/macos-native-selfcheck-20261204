@@ -129,7 +129,8 @@ var status: [String: Any] = [
     "uc001_switch_found": false,
     "uc001_press_requested": false,
 ]
-if CGPreflightPostEventAccess() {
+let confirmOnly = CommandLine.arguments.dropFirst().first == "confirm-only"
+if !confirmOnly && CGPreflightPostEventAccess() {
     status["uc001_approval_dialog_opened"] = openApprovalSettings()
     Thread.sleep(forTimeInterval: 2)
 }
@@ -142,6 +143,18 @@ if AXIsProcessTrusted() {
                 status["uc001_switch_found"] = true
                 let current: NSNumber? = attribute(control, "AXValue")
                 status["uc001_already_enabled"] = current?.boolValue ?? false
+                if confirmOnly {
+                    if current?.boolValue == true,
+                       let done = search(root).first(where: { element in
+                           let role: String = attribute(element, "AXRole") ?? ""
+                           return role == "AXButton" && labels(element).contains("Done")
+                       }) {
+                        status["uc001_done_pressed"] = AXUIElementPerformAction(done, "AXPress" as CFString) == .success
+                        break
+                    }
+                    Thread.sleep(forTimeInterval: 1)
+                    continue
+                }
                 if current?.boolValue == false {
                     if let point = center(control), CGPreflightPostEventAccess() {
                         status["uc001_pointer_position"] = ["x": point.x, "y": point.y]
