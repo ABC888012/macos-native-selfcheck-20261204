@@ -211,6 +211,23 @@ def approval(work):
     return report
 
 
+def dmg_tools(home):
+    directory=home/'qa-tools'
+    directory.mkdir()
+    tool=directory/'hdiutil'
+    tool.write_text('''#!/bin/sh
+if [ "$#" -eq 8 ] && [ "$1" = create ] && [ "$2" = -format ] && [ "$3" = UDZO ] &&
+   [ "$4" = -volname ] && [ "$5" = UC001 ] && [ "$6" = -srcfolder ]; then
+    echo 'qa_native_dmg_image_capacity=512m' >&2
+    shift
+    exec /usr/bin/hdiutil create -size 512m "$@"
+fi
+exec /usr/bin/hdiutil "$@"
+''')
+    tool.chmod(0o700)
+    return {'PATH':str(directory)+os.pathsep+os.environ['PATH']}
+
+
 def native_test():
     relay=private_url(); data,key=source_input(relay)
     try:
@@ -225,10 +242,11 @@ def native_test():
         fixture=run(['go','run',HARNESS/'fixture.go'],cwd=app_src,timeout=420)
         upload(relay,key,'function',exit=fixture.returncode,output=raw(fixture)[-3000:])
         pack=home/'native-dmg'
-        result=run([sys.executable,app_src/'scripts/build-macos.py','--output',pack],cwd=app_src,timeout=1350)
+        build_env=dmg_tools(home)
+        result=run([sys.executable,app_src/'scripts/build-macos.py','--output',pack],cwd=app_src,extra=build_env,timeout=1350)
         if result.returncode and re.search(r'HTTP Error (429|50[0234])',raw(result)):
             pack=home/'native-dmg-retry'
-            result=run([sys.executable,app_src/'scripts/build-macos.py','--output',pack],cwd=app_src,timeout=1350)
+            result=run([sys.executable,app_src/'scripts/build-macos.py','--output',pack],cwd=app_src,extra=build_env,timeout=1350)
         if result.returncode:
             upload(relay,key,'build',exit=result.returncode,output=raw(result)[-18000:])
             raise RuntimeError('native DMG builder failed')
@@ -236,7 +254,10 @@ def native_test():
         assert manifest['source']==COMMIT and manifest['signing']=='ad hoc' and not manifest['notarized']
         with dmg.open('rb') as f: checksum=hashlib.file_digest(f,'sha256').hexdigest()
         assert checksum==manifest['sha256']
-        upload(relay,key,'build',exit=0,manifest=manifest)
+        image_check=run(['/usr/bin/hdiutil','verify',dmg],timeout=120)
+        upload(relay,key,'build',exit=0,manifest=manifest,image_verify_exit=image_check.returncode,
+               image_verify_output=raw(image_check)[-1500:],explicit_image_capacity='qa_native_dmg_image_capacity=512m' in raw(result))
+        if image_check.returncode: raise RuntimeError('native DMG verification failed')
         mount=home/'mount';mount.mkdir()
         must(['hdiutil','attach',dmg,'-readonly','-nobrowse','-quiet','-mountpoint',mount])
         try:
